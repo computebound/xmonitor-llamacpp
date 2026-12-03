@@ -52,7 +52,8 @@ _PROGRESS_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_float, ctypes.c_voi
 _ABORT_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p)
 
 
-class _LlamaModelParams(ctypes.Structure):
+class _LlamaModelParamsV1(ctypes.Structure):
+    """`llama.cpp` 0.0.x (b5000–b8000) `struct llama_model_params`."""
     _fields_ = [
         ("devices", ctypes.c_void_p),
         ("tensor_buft_overrides", ctypes.c_void_p),
@@ -74,7 +75,31 @@ class _LlamaModelParams(ctypes.Structure):
     ]
 
 
-class _LlamaContextParams(ctypes.Structure):
+class _LlamaModelParamsV2(ctypes.Structure):
+    """`llama.cpp` 1.1+ (`qwen35` / MTP era) `struct llama_model_params`."""
+    _fields_ = [
+        ("devices", ctypes.c_void_p),
+        ("tensor_buft_overrides", ctypes.c_void_p),
+        ("n_gpu_layers", ctypes.c_int32),
+        ("split_mode", ctypes.c_int32),
+        ("load_mode", ctypes.c_int32),
+        ("lazy_mode", ctypes.c_int32),
+        ("main_gpu", ctypes.c_int32),
+        ("tensor_split", ctypes.POINTER(ctypes.c_float)),
+        ("progress_callback", _PROGRESS_CB_TYPE),
+        ("progress_callback_user_data", ctypes.c_void_p),
+        ("kv_overrides", ctypes.c_void_p),
+        ("vocab_only", ctypes.c_bool),
+        ("check_tensors", ctypes.c_bool),
+        ("use_extra_bufts", ctypes.c_bool),
+        ("no_host", ctypes.c_bool),
+        ("no_alloc", ctypes.c_bool),
+        ("load_mtp", ctypes.c_bool),
+    ]
+
+
+class _LlamaContextParamsV1(ctypes.Structure):
+    """`llama.cpp` 0.0.x `struct llama_context_params`."""
     _fields_ = [
         ("n_ctx", ctypes.c_uint32),
         ("n_batch", ctypes.c_uint32),
@@ -108,6 +133,50 @@ class _LlamaContextParams(ctypes.Structure):
         ("kv_unified", ctypes.c_bool),
         ("samplers", ctypes.c_void_p),
         ("n_samplers", ctypes.c_size_t),
+    ]
+
+
+class _LlamaContextParamsV2(ctypes.Structure):
+    """`llama.cpp` 1.1+ (`qwen35` / MTP era) `struct llama_context_params`."""
+    _fields_ = [
+        ("n_ctx", ctypes.c_uint32),
+        ("n_batch", ctypes.c_uint32),
+        ("n_ubatch", ctypes.c_uint32),
+        ("n_seq_max", ctypes.c_uint32),
+        ("n_rs_seq", ctypes.c_uint32),
+        ("n_outputs_max", ctypes.c_uint32),
+        ("n_outputs_max_per_seq", ctypes.c_uint32),
+        ("n_threads", ctypes.c_int32),
+        ("n_threads_batch", ctypes.c_int32),
+        ("ctx_type", ctypes.c_int32),
+        ("rope_scaling_type", ctypes.c_int32),
+        ("pooling_type", ctypes.c_int32),
+        ("attention_type", ctypes.c_int32),
+        ("flash_attn_type", ctypes.c_int32),
+        ("rope_freq_base", ctypes.c_float),
+        ("rope_freq_scale", ctypes.c_float),
+        ("yarn_ext_factor", ctypes.c_float),
+        ("yarn_attn_factor", ctypes.c_float),
+        ("yarn_beta_fast", ctypes.c_float),
+        ("yarn_beta_slow", ctypes.c_float),
+        ("yarn_orig_ctx", ctypes.c_uint32),
+        ("cb_eval", _CB_EVAL_TYPE),
+        ("cb_eval_user_data", ctypes.c_void_p),
+        ("type_k", ctypes.c_int32),
+        ("type_v", ctypes.c_int32),
+        ("moe_cache_size", ctypes.c_size_t),
+        ("moe_cache_cpu_share", ctypes.c_float),
+        ("abort_callback", _ABORT_CB_TYPE),
+        ("abort_callback_data", ctypes.c_void_p),
+        ("embeddings", ctypes.c_bool),
+        ("offload_kqv", ctypes.c_bool),
+        ("no_perf", ctypes.c_bool),
+        ("op_offload", ctypes.c_bool),
+        ("swa_full", ctypes.c_bool),
+        ("kv_unified", ctypes.c_bool),
+        ("samplers", ctypes.c_void_p),
+        ("n_samplers", ctypes.c_size_t),
+        ("ctx_other", ctypes.c_void_p),
     ]
 
 
@@ -252,22 +321,27 @@ class LlamaCppLibrary:
         L = self.lib
         G = self.ggml_base
 
+        # Auto-detect llama.cpp 1.1+ ABI (added load_mode, lazy_mode, n_rs_seq, ctx_type, moe_cache_size, ctx_other)
+        self.abi_version = 2 if hasattr(L, "llama_model_n_layer_nextn") else 1
+        model_params_cls = _LlamaModelParamsV2 if self.abi_version >= 2 else _LlamaModelParamsV1
+        ctx_params_cls = _LlamaContextParamsV2 if self.abi_version >= 2 else _LlamaContextParamsV1
+
         L.llama_backend_init.argtypes = []
         L.llama_backend_init.restype = None
 
         L.llama_model_default_params.argtypes = []
-        L.llama_model_default_params.restype = _LlamaModelParams
+        L.llama_model_default_params.restype = model_params_cls
 
         L.llama_context_default_params.argtypes = []
-        L.llama_context_default_params.restype = _LlamaContextParams
+        L.llama_context_default_params.restype = ctx_params_cls
 
-        L.llama_model_load_from_file.argtypes = [ctypes.c_char_p, _LlamaModelParams]
+        L.llama_model_load_from_file.argtypes = [ctypes.c_char_p, model_params_cls]
         L.llama_model_load_from_file.restype = ctypes.c_void_p
 
         L.llama_model_free.argtypes = [ctypes.c_void_p]
         L.llama_model_free.restype = None
 
-        L.llama_init_from_model.argtypes = [ctypes.c_void_p, _LlamaContextParams]
+        L.llama_init_from_model.argtypes = [ctypes.c_void_p, ctx_params_cls]
         L.llama_init_from_model.restype = ctypes.c_void_p
 
         L.llama_free.argtypes = [ctypes.c_void_p]
