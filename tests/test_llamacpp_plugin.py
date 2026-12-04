@@ -12,8 +12,8 @@ import numpy as np
 import pytest
 import torch
 
-from xmonitor.serving.guard_proxy import GuardPolicy, create_guard_proxy_server
-from xmonitor.serving.llamacpp_runtime import (
+from xmonitor_guard.proxy import GuardPolicy, create_guard_proxy_server
+from xmonitor_llamacpp.runtime import (
     GGML_TYPE_BF16,
     GGML_TYPE_F16,
     GGML_TYPE_F32,
@@ -21,7 +21,7 @@ from xmonitor.serving.llamacpp_runtime import (
     decode_ggml_tensor_bytes,
     discover_libllama,
 )
-from xmonitor.serving.llamacpp_server import create_llamacpp_server
+from xmonitor_llamacpp.server import create_llamacpp_server
 
 
 def test_decode_ggml_tensor_bytes_all_dtypes():

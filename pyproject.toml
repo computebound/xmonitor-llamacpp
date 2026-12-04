@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xmonitor-llamacpp"
+version = "0.2.1"
+description = "Zero-fork llama.cpp activation monitoring via official cb_eval C API (+0.88% overhead on 27B & 0.0008 parity with vLLM)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "Kedarnath Kolluri"}]
+keywords = ["llama-cpp", "ggml", "gguf", "ai-safety", "activation-probes", "interpretability", "xmonitor"]
+dependencies = [
+    "xmonitor>=0.2.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/kedarkolluri/xmonitor-llamacpp"
+Repository = "https://github.com/kedarkolluri/xmonitor-llamacpp"
+Issues = "https://github.com/kedarkolluri/xmonitor-llamacpp/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "torch>=2.1"]
+
+[project.scripts]
+xmonitor-llamacpp = "xmonitor_llamacpp.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["xmonitor_llamacpp*"]
