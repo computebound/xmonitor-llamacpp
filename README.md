@@ -26,7 +26,7 @@ xmonitor-llamacpp serve \
   --port 30000
 ```
 
-## How it works
+## Implementation
 
 - Registers `cb_eval` on `llama_context_params` and observes only the tapped `l_out-<il>` tensors via `ggml_backend_tensor_get` (returning `false` in the `ask` phase for all other graph nodes).
 - Auto-detects `llama.cpp` `0.0.x` vs `1.1+` (`qwen35`) struct ABIs at load time.
