@@ -33,6 +33,7 @@ from typing import Any, Generator, Sequence
 import numpy as np
 import torch
 
+from xmonitor.monitor import load_monitor
 from xmonitor.streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
 
 logger = logging.getLogger(__name__)
@@ -509,21 +510,13 @@ class LlamaCppXMonitorRuntime:
             [int(x.strip()) for x in str(cfg.layers).split(",") if x.strip()] if cfg.layers else None
         )
         if cfg.checkpoint:
-            ckpt_p = Path(cfg.checkpoint)
-            if not ckpt_p.exists():
-                raise FileNotFoundError(f"[xmonitor.llamacpp] Checkpoint not found: {ckpt_p}")
-            ckpt = torch.load(ckpt_p, map_location="cpu", weights_only=False)
-            if isinstance(ckpt, dict) and ckpt.get("format") == "xmonitor_v2_multi_probe_bank":
-                self.multi_probe_bank = MultiProbeBank.from_checkpoint(
-                    ckpt, device=self.probe_device, abort_probe=cfg.abort_probe
-                )
-                ckpt_layers = [int(x) for x in ckpt.get("tapped_layers", [])]
-                tapped_layers = ckpt_layers or tapped_layers
-            else:
-                self.multi_probe_bank, ckpt_layers, _ = convert_legacy_checkpoint_to_bank(
-                    ckpt, method=cfg.method, device=self.probe_device, abort_probe=cfg.abort_probe
-                )
-                tapped_layers = ckpt_layers or tapped_layers
+            self.multi_probe_bank, ckpt_layers, _ = load_monitor(
+                cfg.checkpoint,
+                device=self.probe_device,
+                method=cfg.method,
+                abort_probe=cfg.abort_probe,
+            )
+            tapped_layers = ckpt_layers or tapped_layers
 
         if not tapped_layers:
             fracs = (0.25, 0.50, 0.625, 0.75, 0.985)
