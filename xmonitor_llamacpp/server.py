@@ -18,7 +18,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
-from .llamacpp_runtime import LlamaCppXMonitorRuntime
+from .runtime import LlamaCppXMonitorRuntime
 
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):

@@ -13,8 +13,8 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from .llamacpp_runtime import LlamaCppConfig, LlamaCppXMonitorRuntime, discover_libllama
-from .llamacpp_server import create_llamacpp_server
+from .runtime import LlamaCppConfig, LlamaCppXMonitorRuntime, discover_libllama
+from .server import create_llamacpp_server
 
 
 def cmd_status(args: argparse.Namespace) -> None:

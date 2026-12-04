@@ -33,8 +33,7 @@ from typing import Any, Generator, Sequence
 import numpy as np
 import torch
 
-from .streaming_bank import MultiProbeBank
-from .vllm_runtime import _convert_legacy_checkpoint_to_bank
+from ...streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
 
 logger = logging.getLogger(__name__)
 
@@ -521,7 +520,7 @@ class LlamaCppXMonitorRuntime:
                 ckpt_layers = [int(x) for x in ckpt.get("tapped_layers", [])]
                 tapped_layers = ckpt_layers or tapped_layers
             else:
-                self.multi_probe_bank, ckpt_layers, _ = _convert_legacy_checkpoint_to_bank(
+                self.multi_probe_bank, ckpt_layers, _ = convert_legacy_checkpoint_to_bank(
                     ckpt, method=cfg.method, device=self.probe_device, abort_probe=cfg.abort_probe
                 )
                 tapped_layers = ckpt_layers or tapped_layers
