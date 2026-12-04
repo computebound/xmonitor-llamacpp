@@ -16,9 +16,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/kedarkolluri/xmonitor-llamacpp"
-Repository = "https://github.com/kedarkolluri/xmonitor-llamacpp"
-Issues = "https://github.com/kedarkolluri/xmonitor-llamacpp/issues"
+Homepage = "https://github.com/computebound/xmonitor-llamacpp"
+Repository = "https://github.com/computebound/xmonitor-llamacpp"
+Issues = "https://github.com/computebound/xmonitor-llamacpp/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "torch>=2.1"]

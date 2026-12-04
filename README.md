@@ -1,6 +1,6 @@
 # xmonitor-llamacpp
 
-Run [xmonitor](https://github.com/kedarkolluri/xmonitor) `.pt` classifier packs on top of any prebuilt `llama.cpp` shared library (`libllama.so`, `libllama.dylib`, or `llama.dll`) using its public `cb_eval` C callback.
+Run [xmonitor](https://github.com/computebound/xmonitor) `.pt` classifier packs on top of any prebuilt `llama.cpp` shared library (`libllama.so`, `libllama.dylib`, or `llama.dll`) using its public `cb_eval` C callback.
 
 No C++ fork or recompilation needed. Works on CUDA, Apple Silicon Metal, Vulkan, ROCm, and CPU, and serves an OpenAI-compatible `/v1/chat/completions` endpoint with live `x_monitor` SSE frames.
 
@@ -8,8 +8,8 @@ No C++ fork or recompilation needed. Works on CUDA, Apple Silicon Metal, Vulkan,
 
 ```bash
 pip install --no-deps \
-  git+https://github.com/kedarkolluri/xmonitor.git \
-  git+https://github.com/kedarkolluri/xmonitor-llamacpp.git
+  git+https://github.com/computebound/xmonitor.git \
+  git+https://github.com/computebound/xmonitor-llamacpp.git
 ```
 
 ## Usage
