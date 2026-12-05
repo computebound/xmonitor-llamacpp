@@ -217,3 +217,13 @@ def test_llamacpp_guard_proxy_progressive_sse_midstream_abort_parity():
         proxy.server_close()
         up_srv.shutdown()
         up_srv.server_close()
+
+
+def test_llamacpp_cli_accepts_multiple_independent_monitors():
+    from xmonitor_llamacpp.cli import build_parser
+    args = build_parser().parse_args([
+        "serve", "--model", "m.gguf",
+        "--xmonitor", "safety=one.pt",
+        "--xmonitor", "persona=two.py:PersonaDist@two.pt",
+    ])
+    assert args.xmonitor_checkpoint == ["safety=one.pt", "persona=two.py:PersonaDist@two.pt"]

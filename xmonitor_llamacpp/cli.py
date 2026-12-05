@@ -33,9 +33,11 @@ def cmd_status(args: argparse.Namespace) -> None:
 
 
 def cmd_serve(args: argparse.Namespace) -> None:
+    raw_ckpt = args.xmonitor_checkpoint
+    ckpt_spec = ",".join(str(x) for x in raw_ckpt if x) if isinstance(raw_ckpt, (list, tuple)) else raw_ckpt
     cfg = LlamaCppConfig(
         model_path=args.model,
-        checkpoint=args.xmonitor_checkpoint,
+        checkpoint=ckpt_spec or None,
         method=args.xmonitor_method,
         layers=args.xmonitor_layers,
         stream_interval=args.xmonitor_stream_interval,
@@ -94,7 +96,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sv.add_argument("--disable-prefix-cache", action="store_true", help="Disable KV prefix caching across requests")
     # Exact CLI flag parity with xmonitor-sglang & xmonitor-vllm:
     p_sv.add_argument("--enable-xmonitor", action="store_true", default=True)
-    p_sv.add_argument("--xmonitor-checkpoint", default=None, help="Path to xmonitor probe pack (.pt)")
+    p_sv.add_argument(
+        "--xmonitor-checkpoint",
+        "--xmonitor",
+        dest="xmonitor_checkpoint",
+        action="append",
+        default=None,
+        help="Monitor checkpoint (.pt) or module:Class[@weights.pt]. Repeat flag or comma-separate for multiple independent monitors.",
+    )
     p_sv.add_argument("--xmonitor-method", default="auto")
     p_sv.add_argument("--xmonitor-layers", default=None, help="Comma-separated layer indices to tap")
     p_sv.add_argument("--xmonitor-stream-interval", type=int, default=0, help="Emit SSE stream_update every N decode tokens")
