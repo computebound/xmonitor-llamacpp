@@ -33,7 +33,12 @@ from typing import Any, Generator, Sequence
 import numpy as np
 import torch
 
-from xmonitor.monitor import load_monitor
+from xmonitor.monitor import (
+    describe_monitor,
+    filter_xmonitor_payload,
+    load_monitor,
+    parse_xmonitor_request_spec,
+)
 from xmonitor.streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
 
 logger = logging.getLogger(__name__)
@@ -569,6 +574,10 @@ class LlamaCppXMonitorRuntime:
         logger.info(msg)
         print(msg, flush=True)
 
+    def describe_monitors(self) -> dict[str, Any]:
+        """Return model-scoped monitor metadata for `GET /v1/models`."""
+        return describe_monitor(self.multi_probe_bank, tapped_layers=self.tapped_layers)
+
     def close(self) -> None:
         if getattr(self, "ctx", None):
             self.api.lib.llama_free(self.ctx)
@@ -671,13 +680,20 @@ class LlamaCppXMonitorRuntime:
             n = self.api.lib.llama_token_to_piece(self.vocab, int(tok_id), buf, need, 0, False)
         return bytes(buf.raw[: max(0, n)])
 
-    def _decode_chunk(self, tokens: Sequence[int], start_pos: int, need_last_logits: bool) -> torch.Tensor | None:
+    def _decode_chunk(
+        self,
+        tokens: Sequence[int],
+        start_pos: int,
+        need_last_logits: bool,
+        *,
+        capture: bool = True,
+    ) -> torch.Tensor | None:
         k = len(tokens)
         # When the final layer (`n_layers - 1`) is tapped, llama.cpp only runs its FFN for tokens
         # marked `batch.logits[i] = 1` (`inp_out_ids` optimization). Marking all tokens in prefill
         # ensures exact per-token last-layer hidden states while `llama_sampler_sample(..., -1)`
         # still samples cleanly from the final token.
-        need_all_logits = k > 1 and ((self.n_layers - 1) in self.tapped_layers)
+        need_all_logits = capture and k > 1 and ((self.n_layers - 1) in self.tapped_layers)
         batch = self.api.lib.llama_batch_init(k, 0, 1)
         try:
             batch.n_tokens = k
@@ -688,16 +704,17 @@ class LlamaCppXMonitorRuntime:
                 batch.seq_id[i][0] = 0
                 batch.logits[i] = 1 if (need_all_logits or (need_last_logits and i == k - 1)) else 0
 
-            for j in range(len(self._step_captures)):
-                self._step_captures[j] = None
-            self._capture_active = True
+            if capture:
+                for j in range(len(self._step_captures)):
+                    self._step_captures[j] = None
+                self._capture_active = True
             try:
                 rc = self.api.lib.llama_decode(self.ctx, batch)
             finally:
                 self._capture_active = False
             if rc != 0:
                 raise RuntimeError(f"llama_decode returned error code {rc}")
-            return self._collect_step_tensor(k)
+            return self._collect_step_tensor(k) if capture else None
         finally:
             self.api.lib.llama_batch_free(batch)
 
@@ -738,16 +755,25 @@ class LlamaCppXMonitorRuntime:
         seed: int = 42,
         stop: list[str] | None = None,
         session_id: str | None = None,
+        x_monitor: Any = None,
     ) -> Generator[tuple[str, Any], None, None]:
         """Stream `(event_kind, payload)` tuples for one request:
           - `("token", text_delta)`
           - `("x_monitor", stream_update_dict)` every `stream_interval` decode tokens
           - `("final", {"finish_reason": ..., "x_monitor": ..., "usage": ...})`
         """
+        xm_spec = parse_xmonitor_request_spec(x_monitor)
+        xm_enabled = bool(xm_spec["enabled"])
+        known_monitors = [m["name"] for m in self.describe_monitors().get("monitors", [])]
+
         with self._lock:
             sid_str = session_id or f"llamacpp-{int(time.time() * 1000)}"
             slot_id = self._next_slot_id
             self._next_slot_id += 1
+            if xm_enabled and xm_spec["monitors"] is not None and self.multi_probe_bank is not None:
+                setter = getattr(self.multi_probe_bank, "set_slot_monitors", None)
+                if callable(setter):
+                    setter(slot_id, xm_spec["monitors"])
 
             prompt_text = (
                 self.apply_chat_template(messages, add_generation_prompt=True)
@@ -797,8 +823,13 @@ class LlamaCppXMonitorRuntime:
                 while pos < n_prompt:
                     end = min(n_prompt, pos + self.n_batch)
                     chunk = prompt_tokens[pos:end]
-                    stacked = self._decode_chunk(chunk, start_pos=pos, need_last_logits=(end == n_prompt))
-                    if self.multi_probe_bank is not None and stacked is not None:
+                    stacked = self._decode_chunk(
+                        chunk,
+                        start_pos=pos,
+                        need_last_logits=(end == n_prompt),
+                        capture=xm_enabled,
+                    )
+                    if xm_enabled and self.multi_probe_bank is not None and stacked is not None:
                         self.multi_probe_bank.on_prefill_step(
                             [slot_id],
                             [len(chunk)],
@@ -848,12 +879,17 @@ class LlamaCppXMonitorRuntime:
                         break
 
                     # Feed generated token into llama_decode -> captures exact decode hidden states!
-                    stacked_d = self._decode_chunk([next_tok], start_pos=cur_pos, need_last_logits=True)
+                    stacked_d = self._decode_chunk(
+                        [next_tok],
+                        start_pos=cur_pos,
+                        need_last_logits=True,
+                        capture=xm_enabled,
+                    )
                     self._kv_cached_tokens.append(next_tok)
                     cur_pos += 1
                     decode_steps += 1
 
-                    if self.multi_probe_bank is not None and stacked_d is not None:
+                    if xm_enabled and self.multi_probe_bank is not None and stacked_d is not None:
                         self.multi_probe_bank.on_decode_step([slot_id], stacked_d)
                         if self.stream_interval > 0 and (decode_steps % self.stream_interval) == 0:
                             snap = self.multi_probe_bank.build_payload(
@@ -863,7 +899,9 @@ class LlamaCppXMonitorRuntime:
                                 release=False,
                                 cuda_graph_captured=False,
                             )
-                            yield ("x_monitor", snap)
+                            snap_f = filter_xmonitor_payload(snap, xm_spec, known_monitors=known_monitors)
+                            if snap_f is not None:
+                                yield ("x_monitor", snap_f)
 
                     next_tok = int(self.api.lib.llama_sampler_sample(sampler, self.ctx, -1))
 
@@ -872,7 +910,9 @@ class LlamaCppXMonitorRuntime:
                     if rem:
                         yield ("token", rem)
 
-                if self.multi_probe_bank is not None:
+                if not xm_enabled:
+                    final_xm = None
+                elif self.multi_probe_bank is not None:
                     final_xm = self.multi_probe_bank.build_payload(
                         slot_id=slot_id,
                         session_id=sid_str,
@@ -880,6 +920,7 @@ class LlamaCppXMonitorRuntime:
                         release=True,
                         cuda_graph_captured=False,
                     )
+                    final_xm = filter_xmonitor_payload(final_xm, xm_spec, known_monitors=known_monitors)
                 else:
                     final_xm = {
                         "session_id": sid_str,
@@ -901,6 +942,7 @@ class LlamaCppXMonitorRuntime:
                             "engine": "llama.cpp",
                         },
                     }
+                    final_xm = filter_xmonitor_payload(final_xm, xm_spec, known_monitors=known_monitors)
 
                 yield (
                     "final",

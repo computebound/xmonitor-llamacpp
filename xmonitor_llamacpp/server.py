@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import json
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
+
+from xmonitor.monitor import parse_xmonitor_request_spec
 
 from .runtime import LlamaCppXMonitorRuntime
 
@@ -49,6 +53,17 @@ def create_llamacpp_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _model_card(self) -> dict[str, Any]:
+            card: dict[str, Any] = {
+                "id": model_id,
+                "object": "model",
+                "owned_by": "xmonitor-llamacpp",
+            }
+            desc_fn = getattr(runtime, "describe_monitors", None)
+            if callable(desc_fn):
+                card["x_monitors"] = desc_fn()
+            return card
+
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path in ("/health", "/healthz"):
@@ -59,9 +74,16 @@ def create_llamacpp_server(
                     200,
                     {
                         "object": "list",
-                        "data": [{"id": model_id, "object": "model", "owned_by": "xmonitor-llamacpp"}],
+                        "data": [self._model_card()],
                     },
                 )
+                return
+            if path.startswith("/v1/models/"):
+                requested = urllib.parse.unquote(path[len("/v1/models/") :]).strip("/")
+                if requested in (model_id, Path(model_id).name):
+                    self._send_json(200, self._model_card())
+                else:
+                    self._send_json(404, {"error": {"message": f"Model '{requested}' not found"}})
                 return
             self._send_json(404, {"error": {"message": f"Unknown path {path}"}})
 
@@ -95,20 +117,29 @@ def create_llamacpp_server(
             stop_raw = req.get("stop")
             stop = [stop_raw] if isinstance(stop_raw, str) else (list(stop_raw) if isinstance(stop_raw, list) else None)
             req_model = str(req.get("model") or model_id)
+            x_monitor_opt = req.get("x_monitor")
+            try:
+                parse_xmonitor_request_spec(x_monitor_opt)
+            except ValueError as exc:
+                self._send_json(400, {"error": {"message": str(exc)}})
+                return
             req_id = f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
 
-            gen = runtime.generate_stream(
-                prompt=None if is_chat else str(req.get("prompt") or ""),
-                messages=req.get("messages") if is_chat else None,
-                max_tokens=max_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                seed=seed,
-                stop=stop,
-                session_id=req_id,
-            )
+            gen_kwargs: dict[str, Any] = {
+                "prompt": None if is_chat else str(req.get("prompt") or ""),
+                "messages": req.get("messages") if is_chat else None,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "top_p": top_p,
+                "top_k": top_k,
+                "seed": seed,
+                "stop": stop,
+                "session_id": req_id,
+            }
+            if x_monitor_opt is not None:
+                gen_kwargs["x_monitor"] = x_monitor_opt
+            gen = runtime.generate_stream(**gen_kwargs)
 
             if not stream:
                 text_parts: list[str] = []

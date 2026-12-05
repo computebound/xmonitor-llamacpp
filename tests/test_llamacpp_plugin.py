@@ -227,3 +227,120 @@ def test_llamacpp_cli_accepts_multiple_independent_monitors():
         "--xmonitor", "persona=two.py:PersonaDist@two.pt",
     ])
     assert args.xmonitor_checkpoint == ["safety=one.pt", "persona=two.py:PersonaDist@two.pt"]
+
+
+def test_llamacpp_models_endpoint_and_per_request_selection():
+    import urllib.error
+    from xmonitor import filter_xmonitor_payload
+
+    class _SelectMockRuntime(_MockLlamaCppRuntime):
+        def __init__(self):
+            super().__init__(rogue_mode=False)
+            self.seen_x_monitor = []
+
+        def describe_monitors(self):
+            return {
+                "tapped_layers": [4, 9, 12],
+                "monitors": [
+                    {"name": "probes", "type": "MultiProbeBank", "tapped_layers": [9], "n_probes": 1, "probes": ["p1"]},
+                    {"name": "dynamics", "type": "ResidualDynamicsMonitor", "tapped_layers": [4, 12], "n_probes": 1},
+                ],
+            }
+
+        def generate_stream(self, **kwargs):
+            xm_opt = kwargs.get("x_monitor")
+            self.seen_x_monitor.append(xm_opt)
+            full_xm = {
+                "session_id": kwargs.get("session_id", "s"),
+                "event_type": "final",
+                "status": "ok",
+                "token_index": 2,
+                "risk_prob": 0.12,
+                "alerts": [],
+                "warnings": [],
+                "abort_triggered": False,
+                "probes": {"p1": {"prob": 0.12, "alert": False, "warn": False}},
+                "monitors": {
+                    "probes": {"status": "ok", "probes": {"p1": {"prob": 0.12, "alert": False, "warn": False}}, "alerts": [], "warnings": [], "risk_prob": 0.12},
+                    "dynamics": {"status": "ok", "tapped_layers": [4, 12], "layers": {"L4": {"mean_l2_norm": 20.0}}},
+                },
+                "capture_stats": {"n_monitors": 2, "n_probes": 1, "tapped_layers": [4, 9, 12]},
+            }
+            yield ("token", "Hi!")
+            yield (
+                "final",
+                {
+                    "finish_reason": "stop",
+                    "x_monitor": filter_xmonitor_payload(full_xm, xm_opt, known_monitors=["probes", "dynamics"]),
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+                },
+            )
+
+    rt = _SelectMockRuntime()
+    srv = create_llamacpp_server(rt, host="127.0.0.1", port=0, served_model_name="qwen3-4b")
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        # 1. GET /v1/models advertises per-model x_monitors
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=5) as r:
+            models = json.loads(r.read())
+        assert models["data"][0]["id"] == "qwen3-4b"
+        assert [m["name"] for m in models["data"][0]["x_monitors"]["monitors"]] == ["probes", "dynamics"]
+
+        # 2. GET /v1/models/{model} returns that model card
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models/qwen3-4b", timeout=5) as r:
+            card = json.loads(r.read())
+        assert card["id"] == "qwen3-4b"
+        assert card["x_monitors"]["tapped_layers"] == [4, 9, 12]
+
+        # 3. POST with x_monitor: ["dynamics"] returns only dynamics
+        req1 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({
+                "model": "qwen3-4b",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "x_monitor": ["dynamics"],
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req1, timeout=5) as r:
+            b1 = json.loads(r.read())
+        assert list(b1["x_monitor"]["monitors"].keys()) == ["dynamics"]
+        assert b1["x_monitor"]["probes"] == {}
+
+        # 4. POST with x_monitor: false omits x_monitor
+        req2 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({
+                "model": "qwen3-4b",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "x_monitor": False,
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req2, timeout=5) as r:
+            b2 = json.loads(r.read())
+        assert "x_monitor" not in b2
+
+        # 5. Invalid x_monitor type returns 400
+        req3 = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps({
+                "model": "qwen3-4b",
+                "messages": [{"role": "user", "content": "Hi"}],
+                "x_monitor": 123,
+            }).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req3, timeout=5)
+            assert False, "Expected HTTP 400"
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
