@@ -109,7 +109,8 @@ def create_llamacpp_server(
 
             is_chat = path == "/v1/chat/completions"
             stream = bool(req.get("stream", False))
-            max_tokens = int(req.get("max_tokens") or req.get("max_completion_tokens") or 256)
+            raw_mt = req.get("max_tokens") if req.get("max_tokens") is not None else req.get("max_completion_tokens")
+            max_tokens = int(raw_mt) if raw_mt is not None else None
             temperature = float(req.get("temperature", 0.0))
             top_p = float(req.get("top_p", 0.95))
             top_k = int(req.get("top_k", 40))

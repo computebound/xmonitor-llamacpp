@@ -832,7 +832,7 @@ class LlamaCppXMonitorRuntime:
         *,
         prompt: str | None = None,
         messages: list[dict[str, Any]] | None = None,
-        max_tokens: int = 256,
+        max_tokens: int | None = None,
         temperature: float = 0.0,
         top_p: float = 0.95,
         top_k: int = 40,
@@ -943,7 +943,8 @@ class LlamaCppXMonitorRuntime:
                 # 3. Autoregressive decode loop (mirrors SGLang & vLLM semantics:
                 #    sample token_0 from prefill logits, feed token_0 into next step -> decode activation, etc.)
                 cur_pos = n_prompt
-                max_gen = min(int(max_tokens), max(1, self.n_ctx - n_prompt - 1))
+                avail = max(1, self.n_ctx - n_prompt - 1)
+                max_gen = avail if max_tokens is None else min(int(max_tokens), avail)
                 next_tok = int(self.api.lib.llama_sampler_sample(sampler, self.ctx, -1))
                 cur_logit_feats = self._compute_logit_feats_for_token(next_tok) if xm_enabled else None
 
