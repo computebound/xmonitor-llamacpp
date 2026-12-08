@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from xmonitor.monitor import parse_xmonitor_request_spec
+from xmonitor.monitor import parse_xmonitor_request_spec, parse_xsteer_request_spec
 
 from .runtime import LlamaCppXMonitorRuntime
 
@@ -118,8 +118,10 @@ def create_llamacpp_server(
             stop = [stop_raw] if isinstance(stop_raw, str) else (list(stop_raw) if isinstance(stop_raw, list) else None)
             req_model = str(req.get("model") or model_id)
             x_monitor_opt = req.get("x_monitor")
+            x_steer_opt = req.get("x_steer")
             try:
                 parse_xmonitor_request_spec(x_monitor_opt)
+                parse_xsteer_request_spec(x_steer_opt)
             except ValueError as exc:
                 self._send_json(400, {"error": {"message": str(exc)}})
                 return
@@ -139,6 +141,8 @@ def create_llamacpp_server(
             }
             if x_monitor_opt is not None:
                 gen_kwargs["x_monitor"] = x_monitor_opt
+            if x_steer_opt is not None:
+                gen_kwargs["x_steer"] = x_steer_opt
             gen = runtime.generate_stream(**gen_kwargs)
 
             if not stream:

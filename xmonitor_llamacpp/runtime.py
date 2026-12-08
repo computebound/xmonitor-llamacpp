@@ -35,9 +35,11 @@ import torch
 
 from xmonitor.monitor import (
     describe_monitor,
+    extract_steering_vectors,
     filter_xmonitor_payload,
     load_monitor,
     parse_xmonitor_request_spec,
+    parse_xsteer_request_spec,
 )
 from xmonitor.streaming_bank import MultiProbeBank, convert_legacy_checkpoint_to_bank
 
@@ -278,6 +280,20 @@ def decode_ggml_tensor_bytes(raw_bytes: bytes, ggml_type: int, n_rows: int, n_co
     raise ValueError(f"Unsupported GGML activation dtype code: {ggml_type}")
 
 
+def encode_ggml_tensor_bytes(arr_f32: np.ndarray, ggml_type: int) -> bytes:
+    """Encode float32 `[n_rows, n_cols]` back to raw GGML bytes for `ggml_backend_tensor_set`."""
+    a = np.ascontiguousarray(arr_f32, dtype=np.float32)
+    if ggml_type == GGML_TYPE_F32:
+        return a.tobytes()
+    if ggml_type == GGML_TYPE_F16:
+        return np.ascontiguousarray(a, dtype=np.float16).tobytes()
+    if ggml_type == GGML_TYPE_BF16:
+        u32 = a.view(np.uint32)
+        u16 = ((u32 + 0x7FFF + ((u32 >> 16) & 1)) >> 16).astype(np.uint16)
+        return np.ascontiguousarray(u16).tobytes()
+    raise ValueError(f"Unsupported GGML activation dtype code: {ggml_type}")
+
+
 def common_prefix_len(a: Sequence[int], b: Sequence[int], *, max_len: int | None = None) -> int:
     limit = min(len(a), len(b))
     if max_len is not None:
@@ -363,6 +379,17 @@ class LlamaCppLibrary:
 
         L.llama_vocab_is_eog.argtypes = [ctypes.c_void_p, ctypes.c_int32]
         L.llama_vocab_is_eog.restype = ctypes.c_bool
+
+        if hasattr(L, "llama_vocab_n_tokens"):
+            L.llama_vocab_n_tokens.argtypes = [ctypes.c_void_p]
+            L.llama_vocab_n_tokens.restype = ctypes.c_int32
+        elif hasattr(L, "llama_n_vocab"):
+            L.llama_n_vocab.argtypes = [ctypes.c_void_p]
+            L.llama_n_vocab.restype = ctypes.c_int32
+
+        if hasattr(L, "llama_get_logits_ith"):
+            L.llama_get_logits_ith.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+            L.llama_get_logits_ith.restype = ctypes.POINTER(ctypes.c_float)
 
         L.llama_model_chat_template.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         L.llama_model_chat_template.restype = ctypes.c_char_p
@@ -462,6 +489,10 @@ class LlamaCppLibrary:
         G.ggml_backend_tensor_get.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
         G.ggml_backend_tensor_get.restype = None
 
+        if hasattr(G, "ggml_backend_tensor_set"):
+            G.ggml_backend_tensor_set.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+            G.ggml_backend_tensor_set.restype = None
+
 
 @dataclass
 class LlamaCppConfig:
@@ -503,6 +534,12 @@ class LlamaCppXMonitorRuntime:
         self.vocab = self.api.lib.llama_model_get_vocab(self.model)
         self.n_layers = int(self.api.lib.llama_model_n_layer(self.model))
         self.d_model = int(self.api.lib.llama_model_n_embd(self.model))
+        if hasattr(self.api.lib, "llama_vocab_n_tokens"):
+            self.n_vocab = int(self.api.lib.llama_vocab_n_tokens(self.vocab))
+        elif hasattr(self.api.lib, "llama_n_vocab"):
+            self.n_vocab = int(self.api.lib.llama_n_vocab(self.vocab))
+        else:
+            self.n_vocab = 0
 
         # 2. Load MultiProbeBank (exact same `.pt` contract as SGLang & vLLM!)
         if cfg.probe_device == "auto":
@@ -532,14 +569,28 @@ class LlamaCppXMonitorRuntime:
         if not self.tapped_layers:
             raise ValueError(f"No valid tapped layers in {tapped_layers} for model with {self.n_layers} layers")
 
-        # Lookup table: GGML tensor name bytes -> tap index 0..L-1
+        # Lookup table: GGML tensor name bytes -> (tap index 0..L-1, layer_idx)
         self._tap_name_to_idx: dict[bytes, int] = {
             f"l_out-{layer_idx}".encode("ascii"): tap_i
             for tap_i, layer_idx in enumerate(self.tapped_layers)
         }
+        self._tap_name_to_layer: dict[bytes, int] = {
+            f"l_out-{layer_idx}".encode("ascii"): layer_idx
+            for layer_idx in self.tapped_layers
+        }
         self._step_captures: list[np.ndarray | None] = [None] * len(self.tapped_layers)
         self._capture_active: bool = False
         self._scratch_bytes = bytearray()
+
+        # Steering vectors extracted from loaded monitors: {monitor_name: {layer_idx: unit_vec_f32}}
+        self._steering_bank: dict[str, dict[int, np.ndarray]] = extract_steering_vectors(self.multi_probe_bank)
+        for _mname, per_l in self._steering_bank.items():
+            for l_id in per_l:
+                key_b = f"l_out-{int(l_id)}".encode("ascii")
+                self._tap_name_to_layer.setdefault(key_b, int(l_id))
+        self._active_steer_deltas: dict[int, np.ndarray] = {}
+        self._has_tensor_set: bool = hasattr(self.api.ggml_base, "ggml_backend_tensor_set")
+        self._has_logits_ith: bool = hasattr(self.api.lib, "llama_get_logits_ith") and self.n_vocab > 0
 
         # 3. Create llama_context with official `cb_eval` hook!
         self._cb_eval_ref = _CB_EVAL_TYPE(self._on_ggml_eval)
@@ -576,7 +627,9 @@ class LlamaCppXMonitorRuntime:
 
     def describe_monitors(self) -> dict[str, Any]:
         """Return model-scoped monitor metadata for `GET /v1/models`."""
-        return describe_monitor(self.multi_probe_bank, tapped_layers=self.tapped_layers)
+        desc = describe_monitor(self.multi_probe_bank, tapped_layers=self.tapped_layers)
+        desc["steerable_monitors"] = sorted(self._steering_bank.keys()) if self._has_tensor_set else []
+        return desc
 
     def close(self) -> None:
         if getattr(self, "ctx", None):
@@ -588,16 +641,19 @@ class LlamaCppXMonitorRuntime:
 
     def _on_ggml_eval(self, tensor_ptr: int, ask: bool, _user_data: int) -> bool:
         """Official `ggml_backend_sched_eval_callback` invoked by `llama.cpp` during graph compute."""
-        if not self._capture_active or not tensor_ptr:
+        steer_on = bool(self._active_steer_deltas) and self._has_tensor_set
+        if (not self._capture_active and not steer_on) or not tensor_ptr:
             return False
         name_b = self.api.ggml_base.ggml_get_name(tensor_ptr)
         if not name_b:
             return False
-        tap_idx = self._tap_name_to_idx.get(name_b)
-        if tap_idx is None:
+        tap_idx = self._tap_name_to_idx.get(name_b) if self._capture_active else None
+        layer_id = self._tap_name_to_layer.get(name_b) if steer_on else None
+        steer_delta = self._active_steer_deltas.get(layer_id) if layer_id is not None else None
+        if tap_idx is None and steer_delta is None:
             return False
         if ask:
-            # Tell GGML scheduler we want the post-compute callback ONLY for this tapped layer!
+            # Tell GGML scheduler we want the post-compute callback ONLY for tapped/steered layers!
             return True
 
         nbytes = int(self.api.ggml_base.ggml_nbytes(tensor_ptr))
@@ -606,13 +662,41 @@ class LlamaCppXMonitorRuntime:
         if nbytes <= 0 or nrows <= 0 or nelem <= 0:
             return True
         ncols = nelem // nrows
-        # `ggml_tensor.type` is always the first 4-byte enum field at offset 0
         ggml_type = int(ctypes.c_int32.from_address(tensor_ptr).value)
 
         buf = (ctypes.c_uint8 * nbytes)()
         self.api.ggml_base.ggml_backend_tensor_get(tensor_ptr, buf, 0, nbytes)
-        self._step_captures[tap_idx] = decode_ggml_tensor_bytes(bytes(buf), ggml_type, nrows, ncols)
+        arr = decode_ggml_tensor_bytes(bytes(buf), ggml_type, nrows, ncols)
+        if steer_delta is not None and steer_delta.shape[0] == ncols:
+            arr = arr + steer_delta[None, :]
+            out_bytes = encode_ggml_tensor_bytes(arr, ggml_type)
+            self.api.ggml_base.ggml_backend_tensor_set(tensor_ptr, out_bytes, 0, len(out_bytes))
+        if tap_idx is not None:
+            self._step_captures[tap_idx] = arr
         return True
+
+    def _compute_logit_feats_for_token(self, token_id: int) -> torch.Tensor | None:
+        """Compute 4 free decode-time logit uncertainty stats `[logprob, entropy, top1-top2 margin, prob]`."""
+        if not self._has_logits_ith or token_id < 0 or token_id >= self.n_vocab:
+            return None
+        ptr = self.api.lib.llama_get_logits_ith(self.ctx, -1)
+        if not ptr:
+            return None
+        logits = np.ctypeslib.as_array(ptr, shape=(self.n_vocab,)).astype(np.float32, copy=False)
+        m = float(np.max(logits))
+        shifted = logits - m
+        ex = np.exp(shifted)
+        sum_ex = float(np.sum(ex))
+        lse = m + float(np.log(max(sum_ex, 1e-30)))
+        tok_lp = float(logits[token_id]) - lse
+        tok_p = float(np.exp(max(-40.0, tok_lp)))
+        probs = ex / max(sum_ex, 1e-30)
+        # Entropy H(p) = log(sum_ex) - sum(p * shifted)
+        ent = float(np.log(max(sum_ex, 1e-30)) - float(np.dot(probs, shifted)))
+        # Top-2 logit margin in O(V) via argpartition
+        top2 = np.partition(logits, -2)[-2:]
+        margin = float(abs(top2[1] - top2[0]))
+        return torch.tensor([[tok_lp, ent, margin, tok_p]], dtype=torch.float32, device=self.probe_device)
 
     def _collect_step_tensor(self, expected_tokens: int) -> torch.Tensor | None:
         """Stack captured `[T, L, d]` from the just-completed `llama_decode` step."""
@@ -756,6 +840,7 @@ class LlamaCppXMonitorRuntime:
         stop: list[str] | None = None,
         session_id: str | None = None,
         x_monitor: Any = None,
+        x_steer: Any = None,
     ) -> Generator[tuple[str, Any], None, None]:
         """Stream `(event_kind, payload)` tuples for one request:
           - `("token", text_delta)`
@@ -764,9 +849,24 @@ class LlamaCppXMonitorRuntime:
         """
         xm_spec = parse_xmonitor_request_spec(x_monitor)
         xm_enabled = bool(xm_spec["enabled"])
+        xs_spec = parse_xsteer_request_spec(x_steer)
         known_monitors = [m["name"] for m in self.describe_monitors().get("monitors", [])]
 
         with self._lock:
+            # Compose active per-layer steering deltas for this request
+            active_deltas: dict[int, np.ndarray] = {}
+            for mname, alpha in xs_spec.items():
+                per_l = self._steering_bank.get(mname)
+                if not per_l:
+                    continue
+                for l_id, uvec in per_l.items():
+                    if l_id in active_deltas:
+                        active_deltas[l_id] = active_deltas[l_id] + float(alpha) * uvec
+                    else:
+                        active_deltas[l_id] = (float(alpha) * uvec).astype(np.float32)
+            self._active_steer_deltas = active_deltas
+            steer_active = bool(active_deltas)
+
             sid_str = session_id or f"llamacpp-{int(time.time() * 1000)}"
             slot_id = self._next_slot_id
             self._next_slot_id += 1
@@ -786,9 +886,9 @@ class LlamaCppXMonitorRuntime:
             if len(prompt_tokens) >= self.n_ctx:
                 raise ValueError(f"Prompt length {len(prompt_tokens)} exceeds n_ctx={self.n_ctx}")
 
-            # 1. KV Prefix Cache reuse (exact common prefix, leaving >=1 prompt token to evaluate)
+            # 1. KV Prefix Cache reuse (bypassed whenever x_steer is active so steered KV never mixes!)
             mem = self.api.lib.llama_get_memory(self.ctx)
-            if self.enable_prefix_cache and self._kv_cached_tokens:
+            if self.enable_prefix_cache and not steer_active and self._kv_cached_tokens:
                 lcp = common_prefix_len(
                     self._kv_cached_tokens, prompt_tokens, max_len=max(0, len(prompt_tokens) - 1)
                 )
@@ -845,6 +945,7 @@ class LlamaCppXMonitorRuntime:
                 cur_pos = n_prompt
                 max_gen = min(int(max_tokens), max(1, self.n_ctx - n_prompt - 1))
                 next_tok = int(self.api.lib.llama_sampler_sample(sampler, self.ctx, -1))
+                cur_logit_feats = self._compute_logit_feats_for_token(next_tok) if xm_enabled else None
 
                 while n_generated < max_gen:
                     if self.api.lib.llama_vocab_is_eog(self.vocab, next_tok):
@@ -890,7 +991,10 @@ class LlamaCppXMonitorRuntime:
                     decode_steps += 1
 
                     if xm_enabled and self.multi_probe_bank is not None and stacked_d is not None:
-                        self.multi_probe_bank.on_decode_step([slot_id], stacked_d)
+                        try:
+                            self.multi_probe_bank.on_decode_step([slot_id], stacked_d, logit_feats=cur_logit_feats)
+                        except TypeError:
+                            self.multi_probe_bank.on_decode_step([slot_id], stacked_d)
                         if self.stream_interval > 0 and (decode_steps % self.stream_interval) == 0:
                             snap = self.multi_probe_bank.build_payload(
                                 slot_id=slot_id,
@@ -904,6 +1008,7 @@ class LlamaCppXMonitorRuntime:
                                 yield ("x_monitor", snap_f)
 
                     next_tok = int(self.api.lib.llama_sampler_sample(sampler, self.ctx, -1))
+                    cur_logit_feats = self._compute_logit_feats_for_token(next_tok) if xm_enabled else None
 
                 if utf8_buf:
                     rem = utf8_buf.decode("utf-8", errors="replace")
@@ -957,6 +1062,10 @@ class LlamaCppXMonitorRuntime:
                     },
                 )
             finally:
+                self._active_steer_deltas = {}
+                if steer_active:
+                    # Flush steered KV cache so subsequent unsteered requests stay 100% pure!
+                    self._kv_cached_tokens.clear()
                 if self.multi_probe_bank is not None:
                     self.multi_probe_bank.release_slot(slot_id)
                 self.api.lib.llama_sampler_free(sampler)
