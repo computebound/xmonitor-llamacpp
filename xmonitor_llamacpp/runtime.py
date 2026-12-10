@@ -467,6 +467,15 @@ class LlamaCppLibrary:
         L.llama_sampler_init_dist.argtypes = [ctypes.c_uint32]
         L.llama_sampler_init_dist.restype = ctypes.c_void_p
 
+        if hasattr(L, "llama_sampler_init_penalties"):
+            L.llama_sampler_init_penalties.argtypes = [
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_float,
+            ]
+            L.llama_sampler_init_penalties.restype = ctypes.c_void_p
+
         L.llama_sampler_sample.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32]
         L.llama_sampler_sample.restype = ctypes.c_int32
 
@@ -802,10 +811,32 @@ class LlamaCppXMonitorRuntime:
         finally:
             self.api.lib.llama_batch_free(batch)
 
-    def _build_sampler(self, temperature: float, top_p: float, top_k: int, seed: int) -> ctypes.c_void_p:
+    def _build_sampler(
+        self,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+        seed: int,
+        repetition_penalty: float = 1.0,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+    ) -> ctypes.c_void_p:
         sparams = self.api.lib.llama_sampler_chain_default_params()
         sparams.no_perf = True
         chain = self.api.lib.llama_sampler_chain_init(sparams)
+        if (
+            hasattr(self.api.lib, "llama_sampler_init_penalties")
+            and (abs(float(repetition_penalty) - 1.0) > 1e-4 or abs(float(frequency_penalty)) > 1e-4 or abs(float(presence_penalty)) > 1e-4)
+        ):
+            self.api.lib.llama_sampler_chain_add(
+                chain,
+                self.api.lib.llama_sampler_init_penalties(
+                    128,
+                    float(repetition_penalty),
+                    float(frequency_penalty),
+                    float(presence_penalty),
+                ),
+            )
         if temperature <= 0.0:
             self.api.lib.llama_sampler_chain_add(chain, self.api.lib.llama_sampler_init_greedy())
         else:
@@ -836,6 +867,9 @@ class LlamaCppXMonitorRuntime:
         temperature: float = 0.0,
         top_p: float = 0.95,
         top_k: int = 40,
+        repetition_penalty: float = 1.0,
+        frequency_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
         seed: int = 42,
         stop: list[str] | None = None,
         session_id: str | None = None,
@@ -908,7 +942,15 @@ class LlamaCppXMonitorRuntime:
                 self._kv_cached_tokens.clear()
                 lcp = 0
 
-            sampler = self._build_sampler(temperature=temperature, top_p=top_p, top_k=top_k, seed=seed)
+            sampler = self._build_sampler(
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                seed=seed,
+                repetition_penalty=repetition_penalty,
+                frequency_penalty=frequency_penalty,
+                presence_penalty=presence_penalty,
+            )
             n_prompt = len(prompt_tokens)
             n_generated = 0
             decode_steps = 0
