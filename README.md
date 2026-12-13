@@ -17,12 +17,11 @@ pip install --no-deps \
 ```bash
 xmonitor-llamacpp status
 
-# Run one or many independent monitors (different architectures & layers — engine taps the union once):
+# Run one or more monitors across arbitrary layer subsets:
 xmonitor-llamacpp serve \
   --model ./model.gguf \
   --libllama /path/to/libllama.so \
-  --xmonitor safety=./bank.pt \
-  --xmonitor persona=./persona_dist.pt \
+  --xmonitor bank=./bank.pt \
   --xmonitor gru=./my_gru.py:MyGRUMonitor@./gru_weights.pt \
   --xmonitor-stream-interval 16 \
   --port 30000
@@ -35,7 +34,7 @@ xmonitor-llamacpp serve \
 - Marks `batch.logits[i] = 1` on prefill chunks when the last layer (`n_layers - 1`) is tapped so `inp_out_ids` does not slice out prefill tokens.
 - Reuses KV prefixes via `llama_memory_seq_rm` synced with `MultiProbeBank`'s prefix-anchor LRU cache (`0.0009` cold-vs-warm diff on 4B).
 
-On `Qwen3.8-27B` BF16 GGUF (`llama.cpp 1.1.0-dev`, 34 classifiers, `c=1`, NVIDIA GB10): `4.51` vs `4.55 tok/s` `llama-bench` (`+0.88%`), `0.461 ms` readout. On `Qwen3-4B` BF16, raw scores match `xmonitor-vllm` within `0.0008–0.0177`.
+In 3-block sustained Apple M6 Metal benchmarks (`Qwen3-4B-Instruct-2507` Q8_0, [xmonitor-bench](https://github.com/computebound/xmonitor-bench)): `21.91` (32 probes) and `21.88` (128 probes) vs. `23.58 tok/s` stock `llama-server` (`0.12–0.21 ms` readout, `0.0001` prefix-cache drift). On `Qwen3.8-27B` BF16 GGUF (`llama.cpp 1.1`, `c=1`, NVIDIA GB10): `4.51` vs. `4.55 tok/s` `llama-bench` (`+0.88%`, `0.46 ms` readout). On `Qwen3-4B` BF16, raw scores match `xmonitor-vllm` within `0.0008–0.0462`.
 
 ## Tests
 
